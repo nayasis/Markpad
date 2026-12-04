@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { invoke, convertFileSrc } from '@tauri-apps/api/core';
 	import { listen } from '@tauri-apps/api/event';
-	import { getCurrentWindow } from '@tauri-apps/api/window';
+	import { currentMonitor, getCurrentWindow, PhysicalPosition, PhysicalSize } from '@tauri-apps/api/window';
 	import { onMount, tick, untrack } from 'svelte';
 	import { fly } from 'svelte/transition';
 	import { openUrl } from '@tauri-apps/plugin-opener';
@@ -22,6 +22,7 @@
 	import { tabManager } from './stores/tabs.svelte.js';
 	import { settings } from './stores/settings.svelte.js';
 	import { decodeMarkdownPath, encodeMarkdownPath } from './attachment-path.js';
+	import { easeTowardScrollEnd, getScrollEndProgress } from './scroll-sync.js';
 
 	// syntax highlighting & latex
 	let hljs: any = $state(null);
@@ -36,33 +37,53 @@
 	type EditorHandle = {
 		insertText: (text: string) => void;
 		focus: () => void;
-		syncScrollToLine: (line: number, ratio?: number) => void;
-		getScrollSyncState: () => ScrollSyncState | null;
+		getScrollLine: () => number | null;
+		applyScrollLine: (line: number, endProgress?: number) => void;
+		getScrollEndProgress: () => number;
 	};
 
-	type ScrollSyncState = {
+	type ScrollSyncPane = 'editor' | 'viewer';
+
+	/** Preview y offset paired with the fractional source line rendered there. */
+	type PreviewScrollAnchor = {
+		top: number;
 		line: number;
-		ratio: number;
-		kind: 'cursor' | 'viewport';
-		edge: 'top' | 'bottom' | null;
+	};
+
+	type PreviewScrollMap = {
+		root: HTMLElement;
+		scrollHeight: number;
+		clientWidth: number;
+		anchors: PreviewScrollAnchor[];
 	};
 
 	type ViewMode = 'viewer' | 'edit' | 'split';
+
+	type PdfWindowFullscreenState = {
+		alwaysOnTop: boolean;
+		decorated: boolean;
+		maximized: boolean;
+		position: { x: number; y: number };
+		size: { width: number; height: number };
+	};
 
 	let showSettings = $state(false);
 
 	let recentFiles = $state<string[]>([]);
 	let isFocused = $state(true);
 	let markdownBody = $state<HTMLElement | null>(null);
-	let editorPane = $state<Pick<EditorHandle, 'syncScrollToLine' | 'getScrollSyncState'> | null>(null);
+	let editorPane = $state<Pick<EditorHandle, 'getScrollLine' | 'applyScrollLine' | 'getScrollEndProgress'> | null>(null);
 	let liveMode = $state(true);
 
 	let isDragging = $state(false);
-	let isProgrammaticScroll = false;
-	let lastScrollSyncSource = $state<'editor' | 'viewer'>('editor');
-	let suppressScrollSyncRefresh = $state(false);
+	// The pane the user last interacted with drives linked scrolling; scroll events from
+	// the following pane are never fed back, which keeps the two panes from fighting.
+	let scrollSyncDriver: ScrollSyncPane = 'editor';
+	let previewScrollMap: PreviewScrollMap | null = null;
 	let pendingScrollSyncFrame = 0;
 	let previewImageResizeObserver: ResizeObserver | null = null;
+	let activePdfFullscreenContainer: HTMLElement | null = null;
+	let activePdfWindowFullscreenState: PdfWindowFullscreenState | null = null;
 	let viewMode = $state<ViewMode>((typeof localStorage !== 'undefined' ? (localStorage.getItem('editor.viewMode') as ViewMode | null) : null) ?? 'viewer');
 
 	// derived from tab manager
@@ -269,7 +290,7 @@
 
 			if (src) {
 				const isPdf = isPdfPath(src);
-				const ext = src.split('#')[0].split('?')[0].split('.').pop()?.toLowerCase();
+				const ext = src.split('.').pop()?.toLowerCase();
 				const isVideo = ['mp4', 'webm', 'ogg', 'mov'].includes(ext || '');
 				const isAudio = ['mp3', 'wav', 'aac', 'flac', 'm4a'].includes(ext || '');
 
@@ -290,6 +311,7 @@
 					if (img.hasAttribute('height')) media.setAttribute('height', img.getAttribute('height')!);
 					if (img.hasAttribute('alt')) media.setAttribute('aria-label', img.getAttribute('alt')!);
 					if (img.hasAttribute('title')) media.setAttribute('title', img.getAttribute('title')!);
+					if (img.dataset.sourcepos) media.dataset.sourcepos = img.dataset.sourcepos;
 
 					img.replaceWith(media);
 					continue;
@@ -359,12 +381,69 @@
 					if (firstP.textContent === '' && firstP.nextSibling) firstP.remove();
 
 					while (bq.firstChild) alertDiv.appendChild(bq.firstChild);
+					if (bq.dataset.sourcepos) alertDiv.dataset.sourcepos = bq.dataset.sourcepos;
 					bq.replaceWith(alertDiv);
 				}
 			}
 		}
 
 		return doc.body.innerHTML;
+	}
+
+	function getReusableImageKey(image: Element): string {
+		return [
+			image.getAttribute('data-local-path') ?? '',
+			image.getAttribute('src') ?? '',
+			image.getAttribute('alt') ?? '',
+			image.getAttribute('title') ?? '',
+			image.getAttribute('width') ?? '',
+			image.getAttribute('height') ?? '',
+		].join('|');
+	}
+
+	function reuseStablePreviewImages(nextRoot: ParentNode, currentRoot: ParentNode) {
+		const reusableImages = new Map<string, HTMLImageElement[]>();
+
+		for (const image of Array.from(currentRoot.querySelectorAll('img'))) {
+			const key = getReusableImageKey(image);
+			const existing = reusableImages.get(key);
+			if (existing) {
+				existing.push(image);
+			} else {
+				reusableImages.set(key, [image]);
+			}
+		}
+
+		for (const image of Array.from(nextRoot.querySelectorAll('img'))) {
+			const key = getReusableImageKey(image);
+			const matches = reusableImages.get(key);
+			const reusable = matches?.shift();
+			if (reusable) {
+				// Source lines shift when text above the image changes, so take the fresh ones.
+				const sourcepos = image.getAttribute('data-sourcepos');
+				if (sourcepos === null) {
+					reusable.removeAttribute('data-sourcepos');
+				} else {
+					reusable.setAttribute('data-sourcepos', sourcepos);
+				}
+				image.replaceWith(reusable);
+			}
+		}
+	}
+
+	function updatePreviewMarkup(body: HTMLElement, html: string) {
+		previewScrollMap = null;
+
+		if (!isSplit) {
+			body.innerHTML = html;
+			return;
+		}
+
+		const template = document.createElement('template');
+		template.innerHTML = html;
+		reuseStablePreviewImages(template.content, body);
+		body.replaceChildren(template.content);
+		scheduleScrollSyncRefresh();
 	}
 
 	async function loadMarkdown(filePath: string, options: { navigate?: boolean; skipTabManagement?: boolean; activate?: boolean; fragment?: string | null; linkedFromTabId?: string | null } = {}) {
@@ -469,6 +548,7 @@
 						ADD_TAGS: ['foreignObject'],
 						ADD_ATTR: ['dominant-baseline', 'text-anchor'],
 					});
+					linkMermaidInternalNodes(container);
 					preEl.replaceWith(container);
 				} catch (error) {
 					console.error('Failed to render Mermaid diagram:', error);
@@ -570,34 +650,67 @@
 			const handler = async (e: MouseEvent) => {
 				e.preventDefault();
 				e.stopPropagation();
-				const linkedFromTabId = tabManager.activeTabId;
-
-				try {
-					const isMarkdown = ['.md', '.markdown', '.mdown', '.mkd'].some((ext) => localPath.toLowerCase().endsWith(ext));
-					if (isMarkdown) {
-						await loadMarkdown(localPath, { fragment: localFragment, linkedFromTabId });
-					} else {
-						await invoke('open_file', { path: localPath });
-					}
-				} catch (error) {
-					console.error('Failed to open local link:', error);
-					await askCustom(
-						`Failed to open file: ${error}`,
-						{ title: 'Error', kind: 'error' }
-					);
-				}
+				await openLocalTarget(localPath, localFragment);
 			};
 
 			anchor.addEventListener('click', handler);
 			(anchor as any)._localClickHandler = handler;
 		});
 
-		refreshPreviewImageObservers();
 		attachPdfEmbedHandlers();
+
+		refreshPreviewImageObservers();
 		scheduleScrollSyncRefresh();
 	}
 
-	function scheduleScrollSyncRefresh(source: 'editor' | 'viewer' = lastScrollSyncSource) {
+	async function openLocalTarget(localPath: string, fragment?: string | null) {
+		const linkedFromTabId = tabManager.activeTabId;
+
+		try {
+			const isMarkdown = ['.md', '.markdown', '.mdown', '.mkd'].some((ext) => localPath.toLowerCase().endsWith(ext));
+			if (isMarkdown) {
+				await loadMarkdown(localPath, { fragment, linkedFromTabId });
+			} else {
+				await invoke('open_file', { path: localPath });
+			}
+		} catch (error) {
+			console.error('Failed to open local link:', error);
+			await askCustom(
+				`Failed to open file: ${error}`,
+				{ title: 'Error', kind: 'error' }
+			);
+		}
+	}
+
+	/** Same rule as wikilinks: a name without a file extension refers to a `.md` note. */
+	function hasFileExtension(name: string): boolean {
+		return /[^/\\]\.[a-z0-9]{1,5}$/i.test(name);
+	}
+
+	/**
+	 * Obsidian's `class A,B internal-link;` turns Mermaid nodes into links to the note named by
+	 * the node text (optionally `Note#Heading`), resolved next to the current file.
+	 */
+	function linkMermaidInternalNodes(diagram: HTMLElement) {
+		if (!currentFile) return;
+
+		for (const node of Array.from(diagram.querySelectorAll('g.internal-link'))) {
+			const [name, heading] = (node.textContent ?? '').trim().split('#', 2).map((part) => part.trim());
+			if (!name) continue;
+
+			const localPath = resolvePath(currentFile, hasFileExtension(name) ? name : `${name}.md`);
+			node.setAttribute('role', 'link');
+			node.addEventListener('click', (e) => {
+				e.preventDefault();
+				e.stopPropagation();
+				void openLocalTarget(localPath, heading || null);
+			});
+		}
+	}
+
+	/** Re-align the following pane after the preview layout changed (render, resize, images). */
+	function scheduleScrollSyncRefresh(source: ScrollSyncPane = scrollSyncDriver) {
+		previewScrollMap = null;
 		if (!isSplit || !isScrollSynced) return;
 
 		if (pendingScrollSyncFrame) {
@@ -607,23 +720,12 @@
 		pendingScrollSyncFrame = requestAnimationFrame(() => {
 			pendingScrollSyncFrame = 0;
 
-			if (suppressScrollSyncRefresh) {
-				return;
+			if (source === 'viewer') {
+				syncEditorToPreview();
+			} else {
+				syncPreviewToEditor();
 			}
-
-			if (source === 'viewer' && markdownBody) {
-				syncEditorToPreviewScroll(markdownBody);
-				return;
-			}
-
-			syncPreviewToEditor();
 		});
-	}
-
-	function getSourceMappedElements(root: ParentNode): HTMLElement[] {
-		return Array.from(root.querySelectorAll('[data-sourcepos]'))
-			.filter((node): node is HTMLElement => node instanceof HTMLElement)
-			.filter((node) => node.offsetHeight > 0);
 	}
 
 	function refreshPreviewImageObservers() {
@@ -632,7 +734,9 @@
 
 		if (!markdownBody || typeof ResizeObserver === 'undefined') return;
 
-		const resizeTargets = Array.from(markdownBody.querySelectorAll('img, .markdown-pdf-embed'));
+		const images = Array.from(markdownBody.querySelectorAll('img'));
+		const pdfEmbeds = Array.from(markdownBody.querySelectorAll('.markdown-pdf-embed'));
+		const resizeTargets = [...images, ...pdfEmbeds];
 		if (!resizeTargets.length) return;
 
 		previewImageResizeObserver = new ResizeObserver(() => {
@@ -641,14 +745,44 @@
 
 		for (const target of resizeTargets) {
 			previewImageResizeObserver.observe(target);
+		}
 
-			if (target instanceof HTMLImageElement && !target.complete) {
-				const image = target;
+		for (const image of images) {
+			if (!image.complete) {
 				image.addEventListener('load', () => scheduleScrollSyncRefresh(), { once: true });
 				image.addEventListener('error', () => scheduleScrollSyncRefresh(), { once: true });
 			}
 		}
 	}
+
+	$effect(() => {
+		const body = markdownBody;
+		if (!body) return;
+
+		updatePreviewMarkup(body, htmlContent);
+	});
+
+	$effect(() => {
+		const handleFullscreenChange = () => {
+			const fullscreenElement = document.fullscreenElement as HTMLElement | null;
+			if (fullscreenElement?.classList.contains('markdown-pdf-embed')) {
+				activePdfFullscreenContainer = fullscreenElement;
+				attachPdfEmbedHandlers();
+				return;
+			}
+
+			if (!activePdfFullscreenContainer) return;
+
+			activePdfFullscreenContainer = null;
+			void restorePdfWindowFullscreenState();
+			attachPdfEmbedHandlers();
+		};
+
+		document.addEventListener('fullscreenchange', handleFullscreenChange);
+		return () => {
+			document.removeEventListener('fullscreenchange', handleFullscreenChange);
+		};
+	});
 
 	$effect(() => {
 		if (htmlContent && markdownBody && !isEditing && hljs && renderMathInElement && mermaid) renderRichContent();
@@ -671,8 +805,7 @@
 	$effect(() => {
 		if (!isSplit || !isScrollSynced || !markdownBody || !editorPane) return;
 
-		suppressScrollSyncRefresh = false;
-		lastScrollSyncSource = 'editor';
+		scrollSyncDriver = 'editor';
 		scheduleScrollSyncRefresh('editor');
 	});
 
@@ -687,36 +820,11 @@
 				if (tab) {
 					let scrolled = false;
 
-					if (tab.anchorLine > 0) {
-						// Interpolated Restore
-						// Find element containing the anchor line
-						const elements = getSourceMappedElements(body);
-						for (const el of elements) {
-							const sourcepos = el.dataset.sourcepos;
-							if (sourcepos) {
-								const [start, end] = sourcepos.split('-');
-								const startLine = parseInt(start.split(':')[0]);
-								const endLine = parseInt(end.split(':')[0]);
-
-								if (!isNaN(startLine) && !isNaN(endLine)) {
-									if (tab.anchorLine >= startLine && tab.anchorLine <= endLine) {
-										// Found the container
-										const totalLines = endLine - startLine; // Can be 0 for single line
-										let ratio = 0;
-										if (totalLines > 0) {
-											ratio = (tab.anchorLine - startLine) / totalLines;
-										}
-
-										// Calculate target pixel position
-										// We want the anchor line to be roughly at offset 60
-										const targetOffset = el.offsetTop + el.offsetHeight * ratio - 60;
-										body.scrollTop = Math.max(0, targetOffset);
-										scrolled = true;
-										break;
-									}
-								}
-							}
-						}
+					// Map the anchor line (kept roughly 60px below the top) back through the
+					// scroll-sync mapping, which also covers lines between blocks.
+					if (tab.anchorLine > 0 && getPreviewScrollAnchors(body).length > 1) {
+						body.scrollTop = Math.max(0, getPreviewTopForLine(body, tab.anchorLine) - 60);
+						scrolled = true;
 					}
 
 					if (!scrolled) {
@@ -749,123 +857,140 @@
 		}
 	});
 
-	function getPreviewScrollSyncState(target: HTMLElement): ScrollSyncState | null {
-		const anchorOffset = target.scrollTop + 60;
-		const viewportRatio = target.clientHeight > 0 ? Math.min(1, 60 / target.clientHeight) : 0;
-		const elements = getSourceMappedElements(target);
-		let fallback: ScrollSyncState | null = null;
+	function parseSourceLineRange(el: HTMLElement): { start: number; end: number } | null {
+		const [start, end] = (el.dataset.sourcepos ?? '').split('-');
+		const startLine = parseInt(start?.split(':')[0] ?? '', 10);
+		const endLine = parseInt(end?.split(':')[0] ?? '', 10);
 
-		for (const el of elements) {
-			const sourcepos = el.dataset.sourcepos;
-			if (!sourcepos) continue;
-
-			const [start, end] = sourcepos.split('-');
-			const startLine = parseInt(start.split(':')[0]);
-			const endLine = parseInt(end.split(':')[0]);
-
-			if (isNaN(startLine) || isNaN(endLine)) continue;
-
-			const top = el.offsetTop;
-			const bottom = top + el.offsetHeight;
-			const state: ScrollSyncState = {
-				// Obsidian-style linked scrolling anchors to the first line of the
-				// markdown block instead of interpolating within the rendered block.
-				line: startLine,
-				ratio: viewportRatio,
-				kind: 'viewport',
-				edge: null,
-			};
-
-			if (fallback === null || anchorOffset >= top) {
-				fallback = state;
-			}
-			if (top <= anchorOffset && bottom >= anchorOffset) {
-				return state;
-			}
-		}
-
-		return fallback;
+		if (isNaN(startLine) || isNaN(endLine)) return null;
+		return { start: startLine, end: Math.max(startLine, endLine) };
 	}
 
-	function syncPreviewToEditor(scrollState: ScrollSyncState | null = editorPane?.getScrollSyncState() ?? null) {
-		if (!tabManager.activeTab?.isScrollSynced || !scrollState || !markdownBody) return;
-
-		lastScrollSyncSource = 'editor';
-
-		if (scrollState.kind === 'viewport' && scrollState.edge) {
-			const targetScroll = scrollState.edge === 'top'
-				? 0
-				: Math.max(0, markdownBody.scrollHeight - markdownBody.clientHeight);
-
-			if (Math.abs(markdownBody.scrollTop - targetScroll) > 5) {
-				isProgrammaticScroll = true;
-				markdownBody.scrollTop = targetScroll;
-			}
-
-			syncPreviewState(markdownBody);
-			return;
+	/**
+	 * Map preview y offsets to fractional source lines the way Obsidian's reading view does:
+	 * every top-level block is one section spanning from its start line to the next block's
+	 * start line, and from its top to the next block's top (trailing margin included), with
+	 * linear interpolation in between. Nested lists, tables and quotes are single sections.
+	 */
+	function getPreviewScrollAnchors(root: HTMLElement): PreviewScrollAnchor[] {
+		if (
+			previewScrollMap &&
+			previewScrollMap.root === root &&
+			previewScrollMap.scrollHeight === root.scrollHeight &&
+			previewScrollMap.clientWidth === root.clientWidth
+		) {
+			return previewScrollMap.anchors;
 		}
 
-		scrollToLine(scrollState.line, scrollState.ratio);
-	}
+		const rootRect = root.getBoundingClientRect();
+		// CSS zoom scales client rects but not scrollTop, so convert back to scroll space.
+		const scale = root.offsetHeight > 0 && rootRect.height > 0 ? rootRect.height / root.offsetHeight : 1;
+		const toScrollY = (clientY: number) => (clientY - rootRect.top) / scale - root.clientTop + root.scrollTop;
 
-	function scrollToLine(line: number, ratio: number = 0) {
-		if (!markdownBody) return;
+		// Line 1 sits at scrollTop 0, so the top padding belongs to the first section.
+		const anchors: PreviewScrollAnchor[] = [{ top: 0, line: 1 }];
+		const pushAnchor = (point: PreviewScrollAnchor): boolean => {
+			// Keep both keys increasing so the mapping is invertible; out-of-order blocks
+			// (e.g. footnotes rendered at the end) are skipped.
+			const last = anchors[anchors.length - 1];
+			if (point.line <= last.line || point.top < last.top) return false;
 
-		const elements = getSourceMappedElements(markdownBody);
-		let fallback: { el: HTMLElement; startLine: number } | null = null;
+			anchors.push(point);
+			return true;
+		};
 
-		for (const el of elements) {
-			const sourcepos = el.dataset.sourcepos;
-			if (sourcepos) {
-				const [start, end] = sourcepos.split('-');
-				const startLine = parseInt(start.split(':')[0]);
-				const endLine = parseInt(end.split(':')[0]);
+		let lastSection: { bottom: number; end: number } | null = null;
+		for (const block of Array.from(root.children)) {
+			if (!(block instanceof HTMLElement) || block.offsetHeight === 0) continue;
 
-				if (!isNaN(startLine) && !isNaN(endLine)) {
-					if (line >= startLine) {
-						fallback = { el, startLine };
-					}
+			const mapped = block.matches('[data-sourcepos]') ? block : block.querySelector<HTMLElement>('[data-sourcepos]');
+			const range = mapped ? parseSourceLineRange(mapped) : null;
+			if (!range) continue;
 
-					if (line >= startLine && line <= endLine) {
-						const targetScroll = el.offsetTop - markdownBody.clientHeight * ratio;
-
-						if (Math.abs(markdownBody.scrollTop - targetScroll) > 5) {
-							isProgrammaticScroll = true;
-							markdownBody.scrollTop = Math.max(0, targetScroll);
-						}
-						return;
-					}
-				}
+			const rect = block.getBoundingClientRect();
+			// A skipped block must not close the mapping, or the real last section loses its end.
+			if (pushAnchor({ top: toScrollY(rect.top), line: range.start })) {
+				lastSection = { bottom: toScrollY(rect.bottom), end: range.end };
 			}
 		}
 
-		if (fallback) {
-			const { el } = fallback;
-			const targetScroll = el.offsetTop - markdownBody.clientHeight * ratio;
+		// The last section ends at its own bottom; positions beyond it clamp to its end line.
+		if (lastSection) pushAnchor({ top: lastSection.bottom, line: lastSection.end + 1 });
 
-			if (Math.abs(markdownBody.scrollTop - targetScroll) > 5) {
-				isProgrammaticScroll = true;
-				markdownBody.scrollTop = Math.max(0, targetScroll);
+		previewScrollMap = {
+			root,
+			scrollHeight: root.scrollHeight,
+			clientWidth: root.clientWidth,
+			anchors,
+		};
+		return anchors;
+	}
+
+	/** Index of the last anchor whose `key` is <= value (anchors are sorted by both keys). */
+	function findAnchorIndex(anchors: PreviewScrollAnchor[], key: keyof PreviewScrollAnchor, value: number): number {
+		let low = 0;
+		let high = anchors.length - 1;
+
+		while (low < high) {
+			const mid = Math.ceil((low + high) / 2);
+			if (anchors[mid][key] <= value) {
+				low = mid;
+			} else {
+				high = mid - 1;
 			}
 		}
+
+		return low;
 	}
 
-	function handleEditorScrollSync(scrollState: ScrollSyncState) {
-		if (tabManager.activeTab?.isScrollSynced) {
-			suppressScrollSyncRefresh = false;
-			syncPreviewToEditor(scrollState);
+	function getPreviewLineAt(root: HTMLElement, y: number): number {
+		const anchors = getPreviewScrollAnchors(root);
+		const index = findAnchorIndex(anchors, 'top', y);
+		const from = anchors[index];
+		const to = anchors[index + 1];
+
+		if (!to || to.top <= from.top) return from.line;
+		return from.line + ((y - from.top) / (to.top - from.top)) * (to.line - from.line);
+	}
+
+	function getPreviewTopForLine(root: HTMLElement, line: number): number {
+		const anchors = getPreviewScrollAnchors(root);
+		const index = findAnchorIndex(anchors, 'line', line);
+		const from = anchors[index];
+		const to = anchors[index + 1];
+
+		if (!to) return from.top;
+		return from.top + ((line - from.line) / (to.line - from.line)) * (to.top - from.top);
+	}
+
+	function syncPreviewToEditor(line: number | null = editorPane?.getScrollLine() ?? null) {
+		const body = markdownBody;
+		if (!tabManager.activeTab?.isScrollSynced || line === null || !body) return;
+
+		const maxScrollTop = Math.max(0, body.scrollHeight - body.clientHeight);
+		const lineTop = Math.min(maxScrollTop, Math.max(0, getPreviewTopForLine(body, line)));
+		const targetScroll = easeTowardScrollEnd(lineTop, maxScrollTop, editorPane?.getScrollEndProgress() ?? 0);
+
+		if (Math.abs(body.scrollTop - targetScroll) >= 1) {
+			body.scrollTop = targetScroll;
 		}
 	}
 
-	function syncEditorToPreviewScroll(target: HTMLElement) {
-		if (!tabManager.activeTab?.isScrollSynced || !editorPane) return;
+	function syncEditorToPreview() {
+		const body = markdownBody;
+		if (!tabManager.activeTab?.isScrollSynced || !editorPane || !body) return;
 
-		const scrollState = getPreviewScrollSyncState(target);
-		if (!scrollState) return;
+		const endProgress = getScrollEndProgress(body.scrollTop, body.scrollHeight, body.clientHeight);
+		editorPane.applyScrollLine(getPreviewLineAt(body, body.scrollTop), endProgress);
+	}
 
-		lastScrollSyncSource = 'viewer';
-		editorPane.syncScrollToLine(scrollState.line, scrollState.ratio);
+	function handleEditorScrollSync(line: number) {
+		if (scrollSyncDriver !== 'editor') return;
+		syncPreviewToEditor(line);
+	}
+
+	function setScrollSyncDriver(pane: ScrollSyncPane) {
+		scrollSyncDriver = pane;
 	}
 
 	function syncPreviewState(target: HTMLElement, syncEditor = false) {
@@ -879,26 +1004,17 @@
 				tabManager.updateTabScrollPercentage(tabManager.activeTabId, 0);
 			}
 
-			const scrollState = getPreviewScrollSyncState(target);
-			tabManager.updateTabAnchorLine(tabManager.activeTabId, scrollState?.line ?? 0);
+			// Fractional line roughly 60px below the top; restored through the same mapping.
+			tabManager.updateTabAnchorLine(tabManager.activeTabId, getPreviewLineAt(target, target.scrollTop + 60));
 		}
 
 		if (syncEditor) {
-			syncEditorToPreviewScroll(target);
+			syncEditorToPreview();
 		}
 	}
 
 	function handleScroll(e: Event) {
-		const target = e.target as HTMLElement;
-
-		if (isProgrammaticScroll) {
-			isProgrammaticScroll = false;
-			syncPreviewState(target);
-			return;
-		}
-
-		suppressScrollSyncRefresh = false;
-		syncPreviewState(target, true);
+		syncPreviewState(e.currentTarget as HTMLElement, scrollSyncDriver === 'viewer');
 	}
 
 	function saveRecentFile(path: string) {
@@ -941,6 +1057,28 @@
 			tabManager.updateTabContent(tab.id, processedInfo);
 		} catch (error) {
 			console.error('Failed to render markdown preview', error);
+		}
+	}
+
+	async function reloadTabFromDisk(tab = tabManager.activeTab) {
+		if (!tab || !tab.path || tab.path === 'HOME' || tab.isDirty) return;
+
+		if (tabSupportsPreview(tab) && !isEditing && !isSplit) {
+			await loadMarkdown(tab.path, { skipTabManagement: true, activate: false });
+			return;
+		}
+
+		try {
+			const content = (await invoke('read_file_content', { path: tab.path })) as string;
+			if (tabManager.activeTabId !== tab.id) return;
+
+			tabManager.setTabRawContent(tab.id, content);
+
+			if (tabSupportsPreview(tab)) {
+				await renderPreviewFromRaw(tab);
+			}
+		} catch (error) {
+			console.error('Failed to reload file from disk', error);
 		}
 	}
 
@@ -988,7 +1126,6 @@
 
 		if (nextMode === 'split') {
 			tabManager.setSplitEnabled(tab.id, true);
-			if (liveMode) toggleLiveMode();
 		}
 	}
 
@@ -1069,10 +1206,10 @@
 
 		const targetScroll = Math.max(0, target.offsetTop - 60);
 		if (Math.abs(markdownBody.scrollTop - targetScroll) > 5) {
-			isProgrammaticScroll = true;
 			markdownBody.scrollTop = targetScroll;
 		}
 
+		scrollSyncDriver = 'viewer';
 		syncPreviewState(markdownBody, true);
 	}
 
@@ -1080,10 +1217,10 @@
 		if (!markdownBody) return;
 
 		if (markdownBody.scrollTop !== 0) {
-			isProgrammaticScroll = true;
 			markdownBody.scrollTop = 0;
 		}
 
+		scrollSyncDriver = 'viewer';
 		syncPreviewState(markdownBody, true);
 	}
 
@@ -1116,10 +1253,6 @@
 	function isImageFile(filename: string): boolean {
 		const ext = filename.split('.').pop()?.toLowerCase();
 		return ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp'].includes(ext || '');
-	}
-
-	function isPdfFile(filename: string): boolean {
-		return filename.split('.').pop()?.toLowerCase() === 'pdf';
 	}
 
 	function sanitizeFilename(filename: string): string {
@@ -1156,13 +1289,12 @@
 			return;
 		}
 
-		let insertedCount = 0;
+		const insertedTexts: string[] = [];
 
 		for (const sourcePath of paths) {
 			try {
 				const originalFilename = sourcePath.split(/[/\\]/).pop() || 'file';
 				const isImage = isImageFile(originalFilename);
-				const isPdf = isPdfFile(originalFilename);
 				const targetFilename = sanitizeFilename(originalFilename);
 
 				const relativePath = await invoke<string>('copy_file_to_attachment', {
@@ -1176,14 +1308,11 @@
 				// Use original filename for alt text (remove extension)
 				const nameWithoutExt = originalFilename.replace(/\.[^/.]+$/, '');
 
-				const text = isImage || isPdf
+				const text = isImage
 					? `![${nameWithoutExt}](${markdownPath})`
 					: `[${originalFilename}](${markdownPath})`;
 
-				// Insert text into Editor component
-				editorComponent?.insertText(text);
-				insertedCount++;
-
+				insertedTexts.push(text);
 			} catch (error) {
 				console.error('Failed to copy file:', error);
 				await askCustom(
@@ -1193,8 +1322,12 @@
 			}
 		}
 
+		if (insertedTexts.length > 0) {
+			editorComponent?.insertText(insertedTexts.join('\n'));
+		}
+
 		// Focus window and editor after all files are processed
-		if (insertedCount > 0) {
+		if (insertedTexts.length > 0) {
 			await tick(); // Wait for DOM updates
 
 			// Focus Tauri window at OS level - try multiple times with delay
@@ -1246,6 +1379,8 @@
 		iframe.allow = 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share';
 		iframe.allowFullscreen = true;
 		container.appendChild(iframe);
+		const sourcepos = element.getAttribute('data-sourcepos');
+		if (sourcepos) container.setAttribute('data-sourcepos', sourcepos);
 		element.replaceWith(container);
 	}
 
@@ -1260,10 +1395,266 @@
 	function appendPdfToolbarActions(actions: HTMLElement, toggleLabel: string) {
 		for (const [action, label] of [
 			['toggle', toggleLabel],
+			['fullscreen', 'Fullscreen'],
 			['open', 'Open'],
 			['copy-path', 'Copy Path'],
 		]) {
 			appendPdfActionButton(actions, action, label);
+		}
+	}
+
+	function parsePdfSizeSpec(value: string): { width: string | null; height: string | null } | null {
+		const trimmed = value.trim();
+		if (!trimmed) return null;
+
+		if (trimmed.includes('x')) {
+			const [widthRaw, heightRaw] = trimmed.split('x', 2);
+			const width = widthRaw.trim();
+			const height = heightRaw.trim();
+			if ((width && !/^\d+$/.test(width)) || (height && !/^\d+$/.test(height))) {
+				return null;
+			}
+			if (!width && !height) return null;
+			return {
+				width: width || null,
+				height: height || null,
+			};
+		}
+
+		return /^\d+$/.test(trimmed)
+			? {
+					width: trimmed,
+					height: null,
+				}
+			: null;
+	}
+
+	function formatPdfSizeSpec(width: string | null, height: string | null): string | null {
+		if (width && height) return `${width}x${height}`;
+		if (width) return width;
+		if (height) return `x${height}`;
+		return null;
+	}
+
+	function parseMarkdownPdfAlt(alt: string): { actualAlt: string; width: string | null; height: string | null } {
+		const parts = alt.split('|');
+		if (parts.length === 0) {
+			return { actualAlt: alt, width: null, height: null };
+		}
+
+		let working = [...parts];
+		if (working.at(-1)?.trim().toLowerCase() === 'hidden') {
+			working = working.slice(0, -1);
+		}
+
+		let width: string | null = null;
+		let height: string | null = null;
+		if (working.length > 1) {
+			const size = parsePdfSizeSpec(working.at(-1) ?? '');
+			if (size) {
+				width = size.width;
+				height = size.height;
+				working = working.slice(0, -1);
+			}
+		}
+
+		return {
+			actualAlt: working.join('|'),
+			width,
+			height,
+		};
+	}
+
+	function getPdfTargetVariants(markdownTarget: string): Set<string> {
+		const variants = new Set<string>();
+		const raw = markdownTarget.trim();
+		if (!raw) return variants;
+
+		variants.add(raw);
+		const withoutSuffix = raw.split('#')[0].split('?')[0];
+		variants.add(withoutSuffix);
+
+		const decoded = decodeMarkdownPath(withoutSuffix);
+		variants.add(decoded);
+		variants.add(encodeMarkdownPath(decoded));
+
+		return variants;
+	}
+
+	function matchesPdfTarget(target: string, variants: Set<string>): boolean {
+		const trimmed = target.trim();
+		if (variants.has(trimmed)) return true;
+
+		const normalized = trimmed.split('#')[0].split('?')[0];
+		if (variants.has(normalized)) return true;
+
+		return variants.has(decodeMarkdownPath(normalized));
+	}
+
+	function buildPdfImageMarkdown(target: string, alt: string, width: string | null, height: string | null, hidden: boolean): string {
+		let formattedAlt = alt;
+		const size = formatPdfSizeSpec(width, height);
+		if (size) {
+			formattedAlt += `|${size}`;
+		}
+		if (hidden) {
+			formattedAlt += '|hidden';
+		}
+		return `![${formattedAlt}](${target})`;
+	}
+
+	function buildPdfObsidianMarkdown(target: string, width: string | null, height: string | null, hidden: boolean): string {
+		let suffix = '';
+		const size = formatPdfSizeSpec(width, height);
+		if (size) {
+			suffix += `|${size}`;
+		}
+		if (hidden) {
+			suffix += '|hidden';
+		}
+		return `![[${target}${suffix}]]`;
+	}
+
+	function rewritePdfVisibilityInContent(
+		content: string,
+		markdownTarget: string,
+		hidden: boolean,
+		fallbackTitle: string,
+		width: string | null,
+		height: string | null,
+	): string {
+		const targetVariants = getPdfTargetVariants(markdownTarget);
+		let updated = false;
+
+		const obsidianUpdated = content.replace(/!\[\[([^\]]+)\]\]/g, (match, inner: string) => {
+			if (updated) return match;
+
+			const parts = inner.split('|');
+			const target = parts.shift()?.trim();
+			if (!target || !matchesPdfTarget(target, targetVariants)) return match;
+
+			let working = [...parts];
+			if (working.at(-1)?.trim().toLowerCase() === 'hidden') {
+				working = working.slice(0, -1);
+			}
+
+			let nextWidth = width;
+			let nextHeight = height;
+			if (working.length > 0) {
+				const size = parsePdfSizeSpec(working.at(-1) ?? '');
+				if (size) {
+					nextWidth = size.width;
+					nextHeight = size.height;
+				}
+			}
+
+			updated = true;
+			return buildPdfObsidianMarkdown(target, nextWidth, nextHeight, hidden);
+		});
+
+		if (updated) return obsidianUpdated;
+
+		const imageUpdated = content.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (match, alt: string, target: string) => {
+			if (updated || !matchesPdfTarget(target, targetVariants)) return match;
+
+			const parsed = parseMarkdownPdfAlt(alt);
+			updated = true;
+			return buildPdfImageMarkdown(
+				target,
+				parsed.actualAlt || fallbackTitle,
+				parsed.width ?? width,
+				parsed.height ?? height,
+				hidden,
+			);
+		});
+
+		if (updated) return imageUpdated;
+
+		return content.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (match, label: string, target: string, offset: number) => {
+			if (updated || (offset > 0 && content[offset - 1] === '!') || !matchesPdfTarget(target, targetVariants)) return match;
+
+			updated = true;
+			return buildPdfImageMarkdown(target, label.trim() || fallbackTitle, width, height, hidden);
+		});
+	}
+
+	async function persistPdfVisibility(container: HTMLElement, hidden: boolean) {
+		const tab = tabManager.activeTab;
+		if (!tab?.path) return;
+
+		const markdownTarget = container.dataset.markdownTarget ?? container.dataset.localPath ?? container.dataset.pdfSrc;
+		if (!markdownTarget) return;
+
+		const title = (container.querySelector('.markdown-pdf-title') as HTMLElement | null)?.textContent?.trim() || 'PDF';
+		const width = container.style.width ? container.style.width.replace(/px$/, '') : null;
+		const rawHeight = container.style.getPropertyValue('--pdf-height').trim();
+		const height = rawHeight ? rawHeight.replace(/px$/, '') : null;
+		const baseContent = isSplit ? tab.rawContent : await invoke<string>('read_file_content', { path: tab.path });
+		const nextContent = rewritePdfVisibilityInContent(baseContent, markdownTarget, hidden, title, width, height);
+
+		if (nextContent === baseContent) return;
+
+		if (isSplit) {
+			tabManager.updateTabRawContent(tab.id, nextContent);
+			return;
+		}
+
+		await invoke('save_file_content', { path: tab.path, content: nextContent });
+		tabManager.setTabRawContent(tab.id, nextContent);
+
+		const html = (await invoke('render_markdown', { content: nextContent })) as string;
+		const processedInfo = processMarkdownHtml(html, tab.path);
+		tabManager.updateTabContent(tab.id, processedInfo);
+	}
+
+	async function enterPdfWindowFullscreenState(container: HTMLElement) {
+		const monitor = await currentMonitor();
+		if (!monitor) {
+			throw new Error('Unable to determine the current monitor.');
+		}
+
+		if (!activePdfWindowFullscreenState) {
+			const [decorated, alwaysOnTop, maximized, position, size] = await Promise.all([
+				appWindow.isDecorated(),
+				appWindow.isAlwaysOnTop(),
+				appWindow.isMaximized(),
+				appWindow.outerPosition(),
+				appWindow.innerSize(),
+			]);
+
+			activePdfWindowFullscreenState = {
+				alwaysOnTop,
+				decorated,
+				maximized,
+				position: { x: position.x, y: position.y },
+				size: { width: size.width, height: size.height },
+			};
+		}
+
+		if (await appWindow.isMaximized()) {
+			await appWindow.unmaximize();
+		}
+
+		await appWindow.setDecorations(false);
+		await appWindow.setAlwaysOnTop(true);
+		await appWindow.setPosition(new PhysicalPosition(monitor.position.x, monitor.position.y));
+		await appWindow.setSize(new PhysicalSize(monitor.size.width, monitor.size.height));
+		await container.requestFullscreen();
+		activePdfFullscreenContainer = container;
+	}
+
+	async function restorePdfWindowFullscreenState() {
+		const state = activePdfWindowFullscreenState;
+		activePdfWindowFullscreenState = null;
+		if (!state) return;
+
+		await appWindow.setAlwaysOnTop(state.alwaysOnTop);
+		await appWindow.setDecorations(state.decorated);
+		await appWindow.setPosition(new PhysicalPosition(state.position.x, state.position.y));
+		await appWindow.setSize(new PhysicalSize(state.size.width, state.size.height));
+
+		if (state.maximized) {
+			await appWindow.maximize();
 		}
 	}
 
@@ -1272,6 +1663,7 @@
 		const container = doc.createElement('div');
 		container.className = 'markdown-pdf-embed';
 		container.dataset.pdfSrc = pdfSrc;
+		container.dataset.markdownTarget = originalSrc;
 
 		const localPath = image.dataset.localPath;
 		if (localPath) container.dataset.localPath = localPath;
@@ -1297,8 +1689,7 @@
 
 		const actions = doc.createElement('div');
 		actions.className = 'markdown-pdf-actions';
-
-		appendPdfToolbarActions(actions, container.classList.contains('markdown-pdf-collapsed') ? 'Show PDF' : 'Hide PDF');
+		appendPdfToolbarActions(actions, 'Hide PDF');
 
 		toolbar.appendChild(actions);
 		container.appendChild(toolbar);
@@ -1308,6 +1699,7 @@
 		frame.src = pdfSrc;
 		frame.title = title;
 		frame.loading = 'lazy';
+		frame.allowFullscreen = true;
 		container.appendChild(frame);
 
 		image.replaceWith(container);
@@ -1318,6 +1710,7 @@
 		const container = doc.createElement('div');
 		container.className = 'markdown-pdf-embed';
 		container.dataset.pdfSrc = pdfSrc;
+		container.dataset.markdownTarget = originalSrc;
 
 		const localPath = anchor.dataset.localPath;
 		if (localPath) container.dataset.localPath = localPath;
@@ -1337,7 +1730,6 @@
 
 		const actions = doc.createElement('div');
 		actions.className = 'markdown-pdf-actions';
-
 		appendPdfToolbarActions(actions, 'Hide PDF');
 
 		toolbar.appendChild(actions);
@@ -1348,6 +1740,7 @@
 		frame.src = pdfSrc;
 		frame.title = title;
 		frame.loading = 'lazy';
+		frame.allowFullscreen = true;
 		container.appendChild(frame);
 
 		replaceTarget.replaceWith(container);
@@ -1360,6 +1753,7 @@
 			const container = embed as HTMLElement;
 			const frame = container.querySelector('iframe.markdown-pdf-frame') as HTMLIFrameElement | null;
 			const toggleButton = container.querySelector('[data-pdf-action="toggle"]') as HTMLButtonElement | null;
+			const fullscreenButton = container.querySelector('[data-pdf-action="fullscreen"]') as HTMLButtonElement | null;
 			const openButton = container.querySelector('[data-pdf-action="open"]') as HTMLButtonElement | null;
 			const copyPathButton = container.querySelector('[data-pdf-action="copy-path"]') as HTMLButtonElement | null;
 
@@ -1370,18 +1764,68 @@
 				toggleButton.setAttribute('aria-expanded', String(!collapsed));
 			};
 
+			const syncPdfActionVisibility = () => {
+				const collapsed = container.classList.contains('markdown-pdf-collapsed');
+				const fullscreen = document.fullscreenElement === container;
+
+				if (toggleButton) {
+					toggleButton.hidden = fullscreen;
+				}
+
+				if (fullscreenButton) {
+					fullscreenButton.hidden = collapsed;
+				}
+			};
+
 			if (toggleButton) {
 				const oldHandler = (toggleButton as any)._pdfClickHandler;
 				if (oldHandler) toggleButton.removeEventListener('click', oldHandler);
 
-				const handler = () => {
+				const handler = async () => {
+					const nextHidden = !container.classList.contains('markdown-pdf-collapsed');
 					container.classList.toggle('markdown-pdf-collapsed');
 					syncToggleLabel();
+					syncPdfActionVisibility();
 					scheduleScrollSyncRefresh();
+
+					try {
+						await persistPdfVisibility(container, nextHidden);
+					} catch (error) {
+						container.classList.toggle('markdown-pdf-collapsed');
+						syncToggleLabel();
+						syncPdfActionVisibility();
+						scheduleScrollSyncRefresh();
+						console.error('Failed to persist PDF visibility:', error);
+						await askCustom(`Failed to save PDF visibility: ${error}`, { title: 'Error', kind: 'error' });
+					}
 				};
 				toggleButton.addEventListener('click', handler);
 				(toggleButton as any)._pdfClickHandler = handler;
 				syncToggleLabel();
+			}
+
+			if (fullscreenButton) {
+				const oldHandler = (fullscreenButton as any)._pdfClickHandler;
+				if (oldHandler) fullscreenButton.removeEventListener('click', oldHandler);
+
+				const handler = async () => {
+					try {
+						if (document.fullscreenElement === container) {
+							await document.exitFullscreen();
+						} else {
+							await enterPdfWindowFullscreenState(container);
+						}
+						syncPdfActionVisibility();
+					} catch (error) {
+						if (!document.fullscreenElement) {
+							await restorePdfWindowFullscreenState().catch(console.error);
+						}
+						console.error('Failed to open PDF in fullscreen:', error);
+						await askCustom(`Failed to open PDF in fullscreen: ${error}`, { title: 'Error', kind: 'error' });
+					}
+				};
+				fullscreenButton.addEventListener('click', handler);
+				(fullscreenButton as any)._pdfClickHandler = handler;
 			}
 
 			if (openButton) {
@@ -1425,6 +1869,8 @@
 				frame.addEventListener('load', handler);
 				(frame as any)._pdfLoadHandler = handler;
 			}
+
+			syncPdfActionVisibility();
 		}
 	}
 
@@ -1598,7 +2044,7 @@
 	async function toggleLiveMode() {
 		liveMode = !liveMode;
 		if (liveMode && currentFile && tabManager.activeTabId && !tabManager.activeTab?.isDirty) {
-			await loadMarkdown(currentFile, { skipTabManagement: true, activate: false });
+			await reloadTabFromDisk();
 		}
 	}
 
@@ -1825,15 +2271,19 @@
 		}
 	}
 
-	let debounceTimer: ReturnType<typeof setTimeout>;
+	let debounceTimer: number;
+	// Tabs whose preview has been rendered from the editor text at least once.
+	const tabsRenderedFromRaw = new Set<string>();
 
 	$effect(() => {
 		const tab = tabManager.activeTab;
 		if (tab && isSplit && tab.rawContent !== undefined) {
+			// A freshly opened tab has its preview but no editor text yet; rendering that empty
+			// text would blank the preview and lose the scroll position (e.g. a `#heading` link).
+			if (tab.rawContent === '' && !tab.isDirty && !tabsRenderedFromRaw.has(tab.id)) return;
+			tabsRenderedFromRaw.add(tab.id);
+
 			clearTimeout(debounceTimer);
-			if (tab.isDirty && isScrollSynced) {
-				suppressScrollSyncRefresh = true;
-			}
 			debounceTimer = setTimeout(() => {
 				invoke('render_markdown', { content: tab.rawContent })
 					.then((html) => {
@@ -2069,7 +2519,7 @@
 					const activeTab = tabManager.activeTab;
 					if (!liveMode || !changedPath || !activeTab?.path || activeTab.isDirty) return;
 					if (normalizeComparablePath(activeTab.path) !== normalizeComparablePath(changedPath)) return;
-					loadMarkdown(activeTab.path, { skipTabManagement: true, activate: false });
+					void reloadTabFromDisk(activeTab);
 				}),
 			);
 
@@ -2260,6 +2710,7 @@
 		}}
 		ontoggleHome={toggleHome}
 		ononpenFileLocation={openFileLocation}
+		oncopyFilePath={() => currentFile && void copyPathToClipboard(currentFile)}
 		ontoggleLiveMode={toggleLiveMode}
 		ontoggleEdit={() => toggleEdit()}
 		ontoggleSplit={() => tabManager.activeTabId && toggleSplitView(tabManager.activeTabId)}
@@ -2308,6 +2759,7 @@
 		}}
 		ontoggleHome={toggleHome}
 		ononpenFileLocation={openFileLocation}
+		oncopyFilePath={() => currentFile && void copyPathToClipboard(currentFile)}
 		ontoggleLiveMode={toggleLiveMode}
 		ontoggleEdit={() => toggleEdit()}
 		ontoggleSplit={() => tabManager.activeTabId && toggleSplitView(tabManager.activeTabId)}
@@ -2340,7 +2792,15 @@
 				role="presentation">
 				<div class="layout-container" class:split={isSplit} class:editing={isEditing}>
 					<!-- Editor Pane -->
-					<div class="pane editor-pane" class:active={isEditing || isSplit} style="flex: {isSplit ? tabManager.activeTab.splitRatio : isEditing ? 1 : 0}">
+					<div
+						class="pane editor-pane"
+						class:active={isEditing || isSplit}
+						style="flex: {isSplit ? tabManager.activeTab.splitRatio : isEditing ? 1 : 0}"
+						role="presentation"
+						onwheelcapture={() => setScrollSyncDriver('editor')}
+						onpointerdowncapture={() => setScrollSyncDriver('editor')}
+						onkeydowncapture={() => setScrollSyncDriver('editor')}
+						ontouchstartcapture={() => setScrollSyncDriver('editor')}>
 						{#if isEditing || isSplit}
 							<Editor
 								bind:this={editorComponent}
@@ -2376,8 +2836,11 @@
 							bind:this={markdownBody}
 							contenteditable="false"
 							class="markdown-body {isFullWidth ? 'full-width' : ''}"
-							bind:innerHTML={htmlContent}
 							onscroll={handleScroll}
+							onwheelcapture={() => setScrollSyncDriver('viewer')}
+							onpointerdowncapture={() => setScrollSyncDriver('viewer')}
+							onkeydowncapture={() => setScrollSyncDriver('viewer')}
+							ontouchstartcapture={() => setScrollSyncDriver('viewer')}
 							tabindex="-1"
 							style="outline: none; font-family: {settings.previewFont}, sans-serif; font-size: {settings.previewFontSize}px;">
 						</article>
@@ -2455,6 +2918,15 @@
 		transform: translate3d(0, 0, 0);
 	}
 
+	/* Like Obsidian's reading view, let the split preview scroll half a pane past the end so
+	   the last lines can stay in sync with the editor. 50% is of the content box, which
+	   excludes the 100px of vertical padding, so add 50px to land on half the pane height. */
+	.layout-container.split .markdown-body::after {
+		content: '';
+		display: block;
+		height: calc(50% + 50px);
+	}
+
 	.markdown-container :global(.markdown-body pre),
 	.markdown-container :global(.markdown-body pre code),
 	.markdown-container :global(.markdown-body pre tt),
@@ -2515,6 +2987,86 @@
 		border-radius: 8px;
 	}
 
+	:global(.markdown-pdf-embed) {
+		width: 100%;
+		max-width: 100%;
+		margin: 1em 0;
+		border: 1px solid var(--color-border-default);
+		border-radius: 8px;
+		overflow: hidden;
+		background: var(--color-canvas-subtle);
+		box-sizing: border-box;
+	}
+
+	:global(.markdown-pdf-toolbar) {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px;
+		padding: 8px 10px;
+		border-bottom: 1px solid var(--color-border-default);
+		background: var(--color-canvas-default);
+	}
+
+	:global(.markdown-pdf-title) {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		color: var(--color-fg-default);
+		font-size: 13px;
+		font-weight: 600;
+	}
+
+	:global(.markdown-pdf-actions) {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		flex-shrink: 0;
+	}
+
+	:global(.markdown-pdf-actions button) {
+		height: 26px;
+		padding: 0 8px;
+		border: 1px solid var(--color-border-default);
+		border-radius: 4px;
+		background: var(--color-canvas-default);
+		color: var(--color-fg-default);
+		font: inherit;
+		font-size: 12px;
+		cursor: pointer;
+	}
+
+	:global(.markdown-pdf-actions button:hover) {
+		background: var(--color-neutral-muted);
+	}
+
+	:global(.markdown-pdf-frame) {
+		display: block;
+		width: 100%;
+		height: var(--pdf-height, 720px);
+		border: 0;
+		background: var(--color-canvas-default);
+	}
+
+	:global(.markdown-pdf-collapsed .markdown-pdf-frame) {
+		display: none;
+	}
+
+	:global(.markdown-pdf-embed:fullscreen) {
+		width: 100%;
+		height: 100%;
+		max-width: none;
+		margin: 0;
+		border-radius: 0;
+		border: none;
+		background: var(--color-canvas-default);
+	}
+
+	:global(.markdown-pdf-embed:fullscreen .markdown-pdf-frame) {
+		height: calc(100% - 43px);
+	}
+
 	:global(.mermaid-diagram) {
 		margin: 1em 0;
 		display: flex;
@@ -2525,6 +3077,14 @@
 	:global(.mermaid-diagram svg) {
 		max-width: 100%;
 		height: auto;
+	}
+
+	:global(.mermaid-diagram g.internal-link) {
+		cursor: pointer;
+	}
+
+	:global(.mermaid-diagram g.internal-link .nodeLabel) {
+		text-decoration: underline;
 	}
 
 	.tooltip {
