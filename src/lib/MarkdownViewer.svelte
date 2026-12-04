@@ -2271,7 +2271,7 @@
 		}
 	}
 
-	let debounceTimer: number;
+	let debounceTimer: ReturnType<typeof setTimeout>;
 	// Tabs whose preview has been rendered from the editor text at least once.
 	const tabsRenderedFromRaw = new Set<string>();
 

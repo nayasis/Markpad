@@ -33,6 +33,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tag_name: v${{ steps.get_version.outputs.version }}
+          target_commitish: ${{ github.sha }}
           name: Markpad v${{ steps.get_version.outputs.version }}
           draft: true
           prerelease: false
@@ -40,6 +41,9 @@ jobs:
 
   build:
     needs: create-release
+    env:
+      PUBLISH_CHOCOLATEY: ${{ secrets.CHOCO_API_KEY != '' }}
+      PUBLISH_SNAP: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS != '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -84,17 +88,11 @@ jobs:
         if: matrix.platform == 'ubuntu-24.04'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libappindicator3-dev \
-          librsvg2-dev \
-          patchelf \
-          rpm \
-          libwebkit2gtk-4.1-0=2.44.0-2 \
-          libwebkit2gtk-4.1-dev=2.44.0-2 \
-          libjavascriptcoregtk-4.1-0=2.44.0-2 \
-          libjavascriptcoregtk-4.1-dev=2.44.0-2 \
-          gir1.2-javascriptcoregtk-4.1=2.44.0-2 \
-          gir1.2-webkit2-4.1=2.44.0-2
           sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf rpm xdg-utils
+
+      - name: Install Snap build dependencies
+        if: matrix.platform == 'ubuntu-24.04' && env.PUBLISH_SNAP == 'true'
+        run: |
           sudo snap install lxd
           sudo lxd waitready
           sudo lxd init --auto
@@ -135,13 +133,12 @@ jobs:
           gh release upload v${{ needs.create-release.outputs.version }} markpad-app.${{ needs.create-release.outputs.version }}.nupkg --clobber
 
       - name: Publish to Chocolatey
-        if: matrix.platform == 'windows-latest' && matrix.arch == 'x64'
+        if: matrix.platform == 'windows-latest' && matrix.arch == 'x64' && env.PUBLISH_CHOCOLATEY == 'true'
         shell: pwsh
         env:
           CHOCO_API_KEY: ${{ secrets.CHOCO_API_KEY }}
         run: |
           choco apikey --key $env:CHOCO_API_KEY --source https://push.chocolatey.org/
-          choco push markpad-app.${{ needs.create-release.outputs.version }}.nupkg --source https://push.chocolatey.org/
           choco push markpad-app.${{ needs.create-release.outputs.version }}.nupkg --source https://push.chocolatey.org/
 
       # --- Windows Build (ARM64) ---
@@ -184,14 +181,13 @@ jobs:
           find src-tauri/target/release/bundle/appimage -name "*.AppImage" -exec gh release upload v${{ needs.create-release.outputs.version }} {} --clobber \;
 
       - name: Build and Publish Snap Package
-        if: matrix.platform == 'ubuntu-24.04'
+        if: matrix.platform == 'ubuntu-24.04' && env.PUBLISH_SNAP == 'true'
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
         run: |
           # Build snap
-          sg lxd -c 'snapcraft pack'
           sg lxd -c 'snapcraft pack'
           
           # Find and upload the snap
