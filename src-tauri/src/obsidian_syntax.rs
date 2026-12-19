@@ -144,7 +144,7 @@ fn push_code_spans(content: &str, range: Range<usize>, ranges: &mut Vec<Range<us
                     break;
                 }
                 search += candidate;
-            } else if starts_blank_line(&content[search..range.end]) {
+            } else if bytes[search] == b'\n' && starts_blank_line(&content[search..range.end]) {
                 break;
             } else {
                 search += 1;
@@ -541,6 +541,13 @@ mod tests {
             html.contains("Pay <span class='math-escaped-dollar'>$</span>5, not $x$."),
             "{html}"
         );
+    }
+
+    #[test]
+    fn renders_multibyte_text_inside_inline_code() {
+        let html = convert_markdown("파일 `한글_경로.md` 및 ``메모 📝`값``");
+        assert!(html.contains("한글_경로.md</code>"), "{html}");
+        assert!(html.contains("메모 📝`값</code>"), "{html}");
     }
 
     #[test]
