@@ -22,6 +22,7 @@
 	import { tabManager } from './stores/tabs.svelte.js';
 	import { settings } from './stores/settings.svelte.js';
 	import { decodeMarkdownPath, encodeMarkdownPath } from './attachment-path.js';
+	import { easeTowardScrollEnd, getScrollEndProgress } from './scroll-sync.js';
 
 	// syntax highlighting & latex
 	let hljs: any = $state(null);
@@ -36,15 +37,24 @@
 	type EditorHandle = {
 		insertText: (text: string) => void;
 		focus: () => void;
-		syncScrollToLine: (line: number, ratio?: number) => void;
-		getScrollSyncState: () => ScrollSyncState | null;
+		getScrollLine: () => number | null;
+		applyScrollLine: (line: number, endProgress?: number) => void;
+		getScrollEndProgress: () => number;
 	};
 
-	type ScrollSyncState = {
+	type ScrollSyncPane = 'editor' | 'viewer';
+
+	/** Preview y offset paired with the fractional source line rendered there. */
+	type PreviewScrollAnchor = {
+		top: number;
 		line: number;
-		ratio: number;
-		kind: 'cursor' | 'viewport';
-		edge: 'top' | 'bottom' | null;
+	};
+
+	type PreviewScrollMap = {
+		root: HTMLElement;
+		scrollHeight: number;
+		clientWidth: number;
+		anchors: PreviewScrollAnchor[];
 	};
 
 	type ViewMode = 'viewer' | 'edit' | 'split';
@@ -62,13 +72,14 @@
 	let recentFiles = $state<string[]>([]);
 	let isFocused = $state(true);
 	let markdownBody = $state<HTMLElement | null>(null);
-	let editorPane = $state<Pick<EditorHandle, 'syncScrollToLine' | 'getScrollSyncState'> | null>(null);
+	let editorPane = $state<Pick<EditorHandle, 'getScrollLine' | 'applyScrollLine' | 'getScrollEndProgress'> | null>(null);
 	let liveMode = $state(true);
 
 	let isDragging = $state(false);
-	let isProgrammaticScroll = false;
-	let lastScrollSyncSource = $state<'editor' | 'viewer'>('editor');
-	let suppressScrollSyncRefresh = $state(false);
+	// The pane the user last interacted with drives linked scrolling; scroll events from
+	// the following pane are never fed back, which keeps the two panes from fighting.
+	let scrollSyncDriver: ScrollSyncPane = 'editor';
+	let previewScrollMap: PreviewScrollMap | null = null;
 	let pendingScrollSyncFrame = 0;
 	let previewImageResizeObserver: ResizeObserver | null = null;
 	let activePdfFullscreenContainer: HTMLElement | null = null;
@@ -300,6 +311,7 @@
 					if (img.hasAttribute('height')) media.setAttribute('height', img.getAttribute('height')!);
 					if (img.hasAttribute('alt')) media.setAttribute('aria-label', img.getAttribute('alt')!);
 					if (img.hasAttribute('title')) media.setAttribute('title', img.getAttribute('title')!);
+					if (img.dataset.sourcepos) media.dataset.sourcepos = img.dataset.sourcepos;
 
 					img.replaceWith(media);
 					continue;
@@ -369,6 +381,7 @@
 					if (firstP.textContent === '' && firstP.nextSibling) firstP.remove();
 
 					while (bq.firstChild) alertDiv.appendChild(bq.firstChild);
+					if (bq.dataset.sourcepos) alertDiv.dataset.sourcepos = bq.dataset.sourcepos;
 					bq.replaceWith(alertDiv);
 				}
 			}
@@ -406,12 +419,21 @@
 			const matches = reusableImages.get(key);
 			const reusable = matches?.shift();
 			if (reusable) {
+				// Source lines shift when text above the image changes, so take the fresh ones.
+				const sourcepos = image.getAttribute('data-sourcepos');
+				if (sourcepos === null) {
+					reusable.removeAttribute('data-sourcepos');
+				} else {
+					reusable.setAttribute('data-sourcepos', sourcepos);
+				}
 				image.replaceWith(reusable);
 			}
 		}
 	}
 
 	function updatePreviewMarkup(body: HTMLElement, html: string) {
+		previewScrollMap = null;
+
 		if (!isSplit) {
 			body.innerHTML = html;
 			return;
@@ -421,6 +443,7 @@
 		template.innerHTML = html;
 		reuseStablePreviewImages(template.content, body);
 		body.replaceChildren(template.content);
+		scheduleScrollSyncRefresh();
 	}
 
 	async function loadMarkdown(filePath: string, options: { navigate?: boolean; skipTabManagement?: boolean; activate?: boolean; fragment?: string | null; linkedFromTabId?: string | null } = {}) {
@@ -525,6 +548,7 @@
 						ADD_TAGS: ['foreignObject'],
 						ADD_ATTR: ['dominant-baseline', 'text-anchor'],
 					});
+					linkMermaidInternalNodes(container);
 					preEl.replaceWith(container);
 				} catch (error) {
 					console.error('Failed to render Mermaid diagram:', error);
@@ -626,22 +650,7 @@
 			const handler = async (e: MouseEvent) => {
 				e.preventDefault();
 				e.stopPropagation();
-				const linkedFromTabId = tabManager.activeTabId;
-
-				try {
-					const isMarkdown = ['.md', '.markdown', '.mdown', '.mkd'].some((ext) => localPath.toLowerCase().endsWith(ext));
-					if (isMarkdown) {
-						await loadMarkdown(localPath, { fragment: localFragment, linkedFromTabId });
-					} else {
-						await invoke('open_file', { path: localPath });
-					}
-				} catch (error) {
-					console.error('Failed to open local link:', error);
-					await askCustom(
-						`Failed to open file: ${error}`,
-						{ title: 'Error', kind: 'error' }
-					);
-				}
+				await openLocalTarget(localPath, localFragment);
 			};
 
 			anchor.addEventListener('click', handler);
@@ -654,7 +663,54 @@
 		scheduleScrollSyncRefresh();
 	}
 
-	function scheduleScrollSyncRefresh(source: 'editor' | 'viewer' = lastScrollSyncSource) {
+	async function openLocalTarget(localPath: string, fragment?: string | null) {
+		const linkedFromTabId = tabManager.activeTabId;
+
+		try {
+			const isMarkdown = ['.md', '.markdown', '.mdown', '.mkd'].some((ext) => localPath.toLowerCase().endsWith(ext));
+			if (isMarkdown) {
+				await loadMarkdown(localPath, { fragment, linkedFromTabId });
+			} else {
+				await invoke('open_file', { path: localPath });
+			}
+		} catch (error) {
+			console.error('Failed to open local link:', error);
+			await askCustom(
+				`Failed to open file: ${error}`,
+				{ title: 'Error', kind: 'error' }
+			);
+		}
+	}
+
+	/** Same rule as wikilinks: a name without a file extension refers to a `.md` note. */
+	function hasFileExtension(name: string): boolean {
+		return /[^/\\]\.[a-z0-9]{1,5}$/i.test(name);
+	}
+
+	/**
+	 * Obsidian's `class A,B internal-link;` turns Mermaid nodes into links to the note named by
+	 * the node text (optionally `Note#Heading`), resolved next to the current file.
+	 */
+	function linkMermaidInternalNodes(diagram: HTMLElement) {
+		if (!currentFile) return;
+
+		for (const node of Array.from(diagram.querySelectorAll('g.internal-link'))) {
+			const [name, heading] = (node.textContent ?? '').trim().split('#', 2).map((part) => part.trim());
+			if (!name) continue;
+
+			const localPath = resolvePath(currentFile, hasFileExtension(name) ? name : `${name}.md`);
+			node.setAttribute('role', 'link');
+			node.addEventListener('click', (e) => {
+				e.preventDefault();
+				e.stopPropagation();
+				void openLocalTarget(localPath, heading || null);
+			});
+		}
+	}
+
+	/** Re-align the following pane after the preview layout changed (render, resize, images). */
+	function scheduleScrollSyncRefresh(source: ScrollSyncPane = scrollSyncDriver) {
+		previewScrollMap = null;
 		if (!isSplit || !isScrollSynced) return;
 
 		if (pendingScrollSyncFrame) {
@@ -664,23 +720,12 @@
 		pendingScrollSyncFrame = requestAnimationFrame(() => {
 			pendingScrollSyncFrame = 0;
 
-			if (suppressScrollSyncRefresh) {
-				return;
+			if (source === 'viewer') {
+				syncEditorToPreview();
+			} else {
+				syncPreviewToEditor();
 			}
-
-			if (source === 'viewer' && markdownBody) {
-				syncEditorToPreviewScroll(markdownBody);
-				return;
-			}
-
-			syncPreviewToEditor();
 		});
-	}
-
-	function getSourceMappedElements(root: ParentNode): HTMLElement[] {
-		return Array.from(root.querySelectorAll('[data-sourcepos]'))
-			.filter((node): node is HTMLElement => node instanceof HTMLElement)
-			.filter((node) => node.offsetHeight > 0);
 	}
 
 	function refreshPreviewImageObservers() {
@@ -760,8 +805,7 @@
 	$effect(() => {
 		if (!isSplit || !isScrollSynced || !markdownBody || !editorPane) return;
 
-		suppressScrollSyncRefresh = false;
-		lastScrollSyncSource = 'editor';
+		scrollSyncDriver = 'editor';
 		scheduleScrollSyncRefresh('editor');
 	});
 
@@ -776,36 +820,11 @@
 				if (tab) {
 					let scrolled = false;
 
-					if (tab.anchorLine > 0) {
-						// Interpolated Restore
-						// Find element containing the anchor line
-						const elements = getSourceMappedElements(body);
-						for (const el of elements) {
-							const sourcepos = el.dataset.sourcepos;
-							if (sourcepos) {
-								const [start, end] = sourcepos.split('-');
-								const startLine = parseInt(start.split(':')[0]);
-								const endLine = parseInt(end.split(':')[0]);
-
-								if (!isNaN(startLine) && !isNaN(endLine)) {
-									if (tab.anchorLine >= startLine && tab.anchorLine <= endLine) {
-										// Found the container
-										const totalLines = endLine - startLine; // Can be 0 for single line
-										let ratio = 0;
-										if (totalLines > 0) {
-											ratio = (tab.anchorLine - startLine) / totalLines;
-										}
-
-										// Calculate target pixel position
-										// We want the anchor line to be roughly at offset 60
-										const targetOffset = el.offsetTop + el.offsetHeight * ratio - 60;
-										body.scrollTop = Math.max(0, targetOffset);
-										scrolled = true;
-										break;
-									}
-								}
-							}
-						}
+					// Map the anchor line (kept roughly 60px below the top) back through the
+					// scroll-sync mapping, which also covers lines between blocks.
+					if (tab.anchorLine > 0 && getPreviewScrollAnchors(body).length > 1) {
+						body.scrollTop = Math.max(0, getPreviewTopForLine(body, tab.anchorLine) - 60);
+						scrolled = true;
 					}
 
 					if (!scrolled) {
@@ -838,123 +857,140 @@
 		}
 	});
 
-	function getPreviewScrollSyncState(target: HTMLElement): ScrollSyncState | null {
-		const anchorOffset = target.scrollTop + 60;
-		const viewportRatio = target.clientHeight > 0 ? Math.min(1, 60 / target.clientHeight) : 0;
-		const elements = getSourceMappedElements(target);
-		let fallback: ScrollSyncState | null = null;
+	function parseSourceLineRange(el: HTMLElement): { start: number; end: number } | null {
+		const [start, end] = (el.dataset.sourcepos ?? '').split('-');
+		const startLine = parseInt(start?.split(':')[0] ?? '', 10);
+		const endLine = parseInt(end?.split(':')[0] ?? '', 10);
 
-		for (const el of elements) {
-			const sourcepos = el.dataset.sourcepos;
-			if (!sourcepos) continue;
-
-			const [start, end] = sourcepos.split('-');
-			const startLine = parseInt(start.split(':')[0]);
-			const endLine = parseInt(end.split(':')[0]);
-
-			if (isNaN(startLine) || isNaN(endLine)) continue;
-
-			const top = el.offsetTop;
-			const bottom = top + el.offsetHeight;
-			const state: ScrollSyncState = {
-				// Obsidian-style linked scrolling anchors to the first line of the
-				// markdown block instead of interpolating within the rendered block.
-				line: startLine,
-				ratio: viewportRatio,
-				kind: 'viewport',
-				edge: null,
-			};
-
-			if (fallback === null || anchorOffset >= top) {
-				fallback = state;
-			}
-			if (top <= anchorOffset && bottom >= anchorOffset) {
-				return state;
-			}
-		}
-
-		return fallback;
+		if (isNaN(startLine) || isNaN(endLine)) return null;
+		return { start: startLine, end: Math.max(startLine, endLine) };
 	}
 
-	function syncPreviewToEditor(scrollState: ScrollSyncState | null = editorPane?.getScrollSyncState() ?? null) {
-		if (!tabManager.activeTab?.isScrollSynced || !scrollState || !markdownBody) return;
-
-		lastScrollSyncSource = 'editor';
-
-		if (scrollState.kind === 'viewport' && scrollState.edge) {
-			const targetScroll = scrollState.edge === 'top'
-				? 0
-				: Math.max(0, markdownBody.scrollHeight - markdownBody.clientHeight);
-
-			if (Math.abs(markdownBody.scrollTop - targetScroll) > 5) {
-				isProgrammaticScroll = true;
-				markdownBody.scrollTop = targetScroll;
-			}
-
-			syncPreviewState(markdownBody);
-			return;
+	/**
+	 * Map preview y offsets to fractional source lines the way Obsidian's reading view does:
+	 * every top-level block is one section spanning from its start line to the next block's
+	 * start line, and from its top to the next block's top (trailing margin included), with
+	 * linear interpolation in between. Nested lists, tables and quotes are single sections.
+	 */
+	function getPreviewScrollAnchors(root: HTMLElement): PreviewScrollAnchor[] {
+		if (
+			previewScrollMap &&
+			previewScrollMap.root === root &&
+			previewScrollMap.scrollHeight === root.scrollHeight &&
+			previewScrollMap.clientWidth === root.clientWidth
+		) {
+			return previewScrollMap.anchors;
 		}
 
-		scrollToLine(scrollState.line, scrollState.ratio);
-	}
+		const rootRect = root.getBoundingClientRect();
+		// CSS zoom scales client rects but not scrollTop, so convert back to scroll space.
+		const scale = root.offsetHeight > 0 && rootRect.height > 0 ? rootRect.height / root.offsetHeight : 1;
+		const toScrollY = (clientY: number) => (clientY - rootRect.top) / scale - root.clientTop + root.scrollTop;
 
-	function scrollToLine(line: number, ratio: number = 0) {
-		if (!markdownBody) return;
+		// Line 1 sits at scrollTop 0, so the top padding belongs to the first section.
+		const anchors: PreviewScrollAnchor[] = [{ top: 0, line: 1 }];
+		const pushAnchor = (point: PreviewScrollAnchor): boolean => {
+			// Keep both keys increasing so the mapping is invertible; out-of-order blocks
+			// (e.g. footnotes rendered at the end) are skipped.
+			const last = anchors[anchors.length - 1];
+			if (point.line <= last.line || point.top < last.top) return false;
 
-		const elements = getSourceMappedElements(markdownBody);
-		let fallback: { el: HTMLElement; startLine: number } | null = null;
+			anchors.push(point);
+			return true;
+		};
 
-		for (const el of elements) {
-			const sourcepos = el.dataset.sourcepos;
-			if (sourcepos) {
-				const [start, end] = sourcepos.split('-');
-				const startLine = parseInt(start.split(':')[0]);
-				const endLine = parseInt(end.split(':')[0]);
+		let lastSection: { bottom: number; end: number } | null = null;
+		for (const block of Array.from(root.children)) {
+			if (!(block instanceof HTMLElement) || block.offsetHeight === 0) continue;
 
-				if (!isNaN(startLine) && !isNaN(endLine)) {
-					if (line >= startLine) {
-						fallback = { el, startLine };
-					}
+			const mapped = block.matches('[data-sourcepos]') ? block : block.querySelector<HTMLElement>('[data-sourcepos]');
+			const range = mapped ? parseSourceLineRange(mapped) : null;
+			if (!range) continue;
 
-					if (line >= startLine && line <= endLine) {
-						const targetScroll = el.offsetTop - markdownBody.clientHeight * ratio;
-
-						if (Math.abs(markdownBody.scrollTop - targetScroll) > 5) {
-							isProgrammaticScroll = true;
-							markdownBody.scrollTop = Math.max(0, targetScroll);
-						}
-						return;
-					}
-				}
+			const rect = block.getBoundingClientRect();
+			// A skipped block must not close the mapping, or the real last section loses its end.
+			if (pushAnchor({ top: toScrollY(rect.top), line: range.start })) {
+				lastSection = { bottom: toScrollY(rect.bottom), end: range.end };
 			}
 		}
 
-		if (fallback) {
-			const { el } = fallback;
-			const targetScroll = el.offsetTop - markdownBody.clientHeight * ratio;
+		// The last section ends at its own bottom; positions beyond it clamp to its end line.
+		if (lastSection) pushAnchor({ top: lastSection.bottom, line: lastSection.end + 1 });
 
-			if (Math.abs(markdownBody.scrollTop - targetScroll) > 5) {
-				isProgrammaticScroll = true;
-				markdownBody.scrollTop = Math.max(0, targetScroll);
+		previewScrollMap = {
+			root,
+			scrollHeight: root.scrollHeight,
+			clientWidth: root.clientWidth,
+			anchors,
+		};
+		return anchors;
+	}
+
+	/** Index of the last anchor whose `key` is <= value (anchors are sorted by both keys). */
+	function findAnchorIndex(anchors: PreviewScrollAnchor[], key: keyof PreviewScrollAnchor, value: number): number {
+		let low = 0;
+		let high = anchors.length - 1;
+
+		while (low < high) {
+			const mid = Math.ceil((low + high) / 2);
+			if (anchors[mid][key] <= value) {
+				low = mid;
+			} else {
+				high = mid - 1;
 			}
 		}
+
+		return low;
 	}
 
-	function handleEditorScrollSync(scrollState: ScrollSyncState) {
-		if (tabManager.activeTab?.isScrollSynced) {
-			suppressScrollSyncRefresh = false;
-			syncPreviewToEditor(scrollState);
+	function getPreviewLineAt(root: HTMLElement, y: number): number {
+		const anchors = getPreviewScrollAnchors(root);
+		const index = findAnchorIndex(anchors, 'top', y);
+		const from = anchors[index];
+		const to = anchors[index + 1];
+
+		if (!to || to.top <= from.top) return from.line;
+		return from.line + ((y - from.top) / (to.top - from.top)) * (to.line - from.line);
+	}
+
+	function getPreviewTopForLine(root: HTMLElement, line: number): number {
+		const anchors = getPreviewScrollAnchors(root);
+		const index = findAnchorIndex(anchors, 'line', line);
+		const from = anchors[index];
+		const to = anchors[index + 1];
+
+		if (!to) return from.top;
+		return from.top + ((line - from.line) / (to.line - from.line)) * (to.top - from.top);
+	}
+
+	function syncPreviewToEditor(line: number | null = editorPane?.getScrollLine() ?? null) {
+		const body = markdownBody;
+		if (!tabManager.activeTab?.isScrollSynced || line === null || !body) return;
+
+		const maxScrollTop = Math.max(0, body.scrollHeight - body.clientHeight);
+		const lineTop = Math.min(maxScrollTop, Math.max(0, getPreviewTopForLine(body, line)));
+		const targetScroll = easeTowardScrollEnd(lineTop, maxScrollTop, editorPane?.getScrollEndProgress() ?? 0);
+
+		if (Math.abs(body.scrollTop - targetScroll) >= 1) {
+			body.scrollTop = targetScroll;
 		}
 	}
 
-	function syncEditorToPreviewScroll(target: HTMLElement) {
-		if (!tabManager.activeTab?.isScrollSynced || !editorPane) return;
+	function syncEditorToPreview() {
+		const body = markdownBody;
+		if (!tabManager.activeTab?.isScrollSynced || !editorPane || !body) return;
 
-		const scrollState = getPreviewScrollSyncState(target);
-		if (!scrollState) return;
+		const endProgress = getScrollEndProgress(body.scrollTop, body.scrollHeight, body.clientHeight);
+		editorPane.applyScrollLine(getPreviewLineAt(body, body.scrollTop), endProgress);
+	}
 
-		lastScrollSyncSource = 'viewer';
-		editorPane.syncScrollToLine(scrollState.line, scrollState.ratio);
+	function handleEditorScrollSync(line: number) {
+		if (scrollSyncDriver !== 'editor') return;
+		syncPreviewToEditor(line);
+	}
+
+	function setScrollSyncDriver(pane: ScrollSyncPane) {
+		scrollSyncDriver = pane;
 	}
 
 	function syncPreviewState(target: HTMLElement, syncEditor = false) {
@@ -968,26 +1004,17 @@
 				tabManager.updateTabScrollPercentage(tabManager.activeTabId, 0);
 			}
 
-			const scrollState = getPreviewScrollSyncState(target);
-			tabManager.updateTabAnchorLine(tabManager.activeTabId, scrollState?.line ?? 0);
+			// Fractional line roughly 60px below the top; restored through the same mapping.
+			tabManager.updateTabAnchorLine(tabManager.activeTabId, getPreviewLineAt(target, target.scrollTop + 60));
 		}
 
 		if (syncEditor) {
-			syncEditorToPreviewScroll(target);
+			syncEditorToPreview();
 		}
 	}
 
 	function handleScroll(e: Event) {
-		const target = e.target as HTMLElement;
-
-		if (isProgrammaticScroll) {
-			isProgrammaticScroll = false;
-			syncPreviewState(target);
-			return;
-		}
-
-		suppressScrollSyncRefresh = false;
-		syncPreviewState(target, true);
+		syncPreviewState(e.currentTarget as HTMLElement, scrollSyncDriver === 'viewer');
 	}
 
 	function saveRecentFile(path: string) {
@@ -1179,10 +1206,10 @@
 
 		const targetScroll = Math.max(0, target.offsetTop - 60);
 		if (Math.abs(markdownBody.scrollTop - targetScroll) > 5) {
-			isProgrammaticScroll = true;
 			markdownBody.scrollTop = targetScroll;
 		}
 
+		scrollSyncDriver = 'viewer';
 		syncPreviewState(markdownBody, true);
 	}
 
@@ -1190,10 +1217,10 @@
 		if (!markdownBody) return;
 
 		if (markdownBody.scrollTop !== 0) {
-			isProgrammaticScroll = true;
 			markdownBody.scrollTop = 0;
 		}
 
+		scrollSyncDriver = 'viewer';
 		syncPreviewState(markdownBody, true);
 	}
 
@@ -1352,6 +1379,8 @@
 		iframe.allow = 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share';
 		iframe.allowFullscreen = true;
 		container.appendChild(iframe);
+		const sourcepos = element.getAttribute('data-sourcepos');
+		if (sourcepos) container.setAttribute('data-sourcepos', sourcepos);
 		element.replaceWith(container);
 	}
 
@@ -2242,15 +2271,19 @@
 		}
 	}
 
-	let debounceTimer: number;
+	let debounceTimer: ReturnType<typeof setTimeout>;
+	// Tabs whose preview has been rendered from the editor text at least once.
+	const tabsRenderedFromRaw = new Set<string>();
 
 	$effect(() => {
 		const tab = tabManager.activeTab;
 		if (tab && isSplit && tab.rawContent !== undefined) {
+			// A freshly opened tab has its preview but no editor text yet; rendering that empty
+			// text would blank the preview and lose the scroll position (e.g. a `#heading` link).
+			if (tab.rawContent === '' && !tab.isDirty && !tabsRenderedFromRaw.has(tab.id)) return;
+			tabsRenderedFromRaw.add(tab.id);
+
 			clearTimeout(debounceTimer);
-			if (tab.isDirty && isScrollSynced) {
-				suppressScrollSyncRefresh = true;
-			}
 			debounceTimer = setTimeout(() => {
 				invoke('render_markdown', { content: tab.rawContent })
 					.then((html) => {
@@ -2759,7 +2792,15 @@
 				role="presentation">
 				<div class="layout-container" class:split={isSplit} class:editing={isEditing}>
 					<!-- Editor Pane -->
-					<div class="pane editor-pane" class:active={isEditing || isSplit} style="flex: {isSplit ? tabManager.activeTab.splitRatio : isEditing ? 1 : 0}">
+					<div
+						class="pane editor-pane"
+						class:active={isEditing || isSplit}
+						style="flex: {isSplit ? tabManager.activeTab.splitRatio : isEditing ? 1 : 0}"
+						role="presentation"
+						onwheelcapture={() => setScrollSyncDriver('editor')}
+						onpointerdowncapture={() => setScrollSyncDriver('editor')}
+						onkeydowncapture={() => setScrollSyncDriver('editor')}
+						ontouchstartcapture={() => setScrollSyncDriver('editor')}>
 						{#if isEditing || isSplit}
 							<Editor
 								bind:this={editorComponent}
@@ -2796,6 +2837,10 @@
 							contenteditable="false"
 							class="markdown-body {isFullWidth ? 'full-width' : ''}"
 							onscroll={handleScroll}
+							onwheelcapture={() => setScrollSyncDriver('viewer')}
+							onpointerdowncapture={() => setScrollSyncDriver('viewer')}
+							onkeydowncapture={() => setScrollSyncDriver('viewer')}
+							ontouchstartcapture={() => setScrollSyncDriver('viewer')}
 							tabindex="-1"
 							style="outline: none; font-family: {settings.previewFont}, sans-serif; font-size: {settings.previewFontSize}px;">
 						</article>
@@ -2871,6 +2916,15 @@
 		height: 100%;
 		overflow-y: auto;
 		transform: translate3d(0, 0, 0);
+	}
+
+	/* Like Obsidian's reading view, let the split preview scroll half a pane past the end so
+	   the last lines can stay in sync with the editor. 50% is of the content box, which
+	   excludes the 100px of vertical padding, so add 50px to land on half the pane height. */
+	.layout-container.split .markdown-body::after {
+		content: '';
+		display: block;
+		height: calc(50% + 50px);
 	}
 
 	.markdown-container :global(.markdown-body pre),
@@ -3023,6 +3077,14 @@
 	:global(.mermaid-diagram svg) {
 		max-width: 100%;
 		height: auto;
+	}
+
+	:global(.mermaid-diagram g.internal-link) {
+		cursor: pointer;
+	}
+
+	:global(.mermaid-diagram g.internal-link .nodeLabel) {
+		text-decoration: underline;
 	}
 
 	.tooltip {

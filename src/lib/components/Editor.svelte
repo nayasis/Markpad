@@ -7,6 +7,7 @@
 	import { openUrl } from '@tauri-apps/plugin-opener';
 	import { hasFiles, hasImage, hasText, readFiles, readImageBinary, readText as readClipboardText } from 'tauri-plugin-clipboard-api';
 	import { encodeMarkdownPath } from '../attachment-path.js';
+	import { easeTowardScrollEnd, getScrollEndProgress as getEndProgress } from '../scroll-sync.js';
 
 	import * as monaco from 'monaco-editor';
 	import editorWorker from 'monaco-editor/esm/vs/editor/editor.worker?worker';
@@ -17,13 +18,6 @@
 	import { conf as markdownConf, language as markdownLanguage } from 'monaco-editor/esm/vs/basic-languages/markdown/markdown.js';
 	import { conf as shellConf, language as shellLanguage } from 'monaco-editor/esm/vs/basic-languages/shell/shell.js';
 	import { initVimMode } from 'monaco-vim';
-
-	type ScrollSyncState = {
-		line: number;
-		ratio: number;
-		kind: 'cursor' | 'viewport';
-		edge: 'top' | 'bottom' | null;
-	};
 
 	let {
 		value = $bindable(),
@@ -58,7 +52,7 @@
 		onnextTab?: () => void;
 		onprevTab?: () => void;
 		onundoClose?: () => void;
-		onscrollsync?: (state: ScrollSyncState) => void;
+		onscrollsync?: (line: number) => void;
 		zoomLevel?: number;
 		theme?: 'system' | 'light' | 'dark';
 	}>();
@@ -66,7 +60,6 @@
 	let container: HTMLDivElement;
 	let vimStatusNode = $state<HTMLDivElement>();
 	let editor: monaco.editor.IStandaloneCodeEditor;
-	let isApplyingExternalScroll = false;
 
 	let cursorPosition = $state<monaco.Position | null>(null);
 	let selectionCount = $state(0);
@@ -244,8 +237,8 @@
 			dragAndDrop: true,
 			automaticLayout: true,
 			minimap: { enabled: settings.minimap },
-			// Leave extra bottom slack so linked scrolling can keep tracking near EOF.
-			scrollBeyondLastLine: true,
+			// Like Obsidian, allow scrolling half a viewport past the end (see syncBottomPadding).
+			scrollBeyondLastLine: false,
 			wordWrap: settings.wordWrap as 'on' | 'off' | 'wordWrapColumn' | 'bounded',
 			lineNumbers: settings.lineNumbers as 'on' | 'off' | 'relative' | 'interval',
 			renderLineHighlight: settings.renderLineHighlight ? 'line' : 'none',
@@ -255,6 +248,19 @@
 			wordBasedSuggestions: 'off',
 			quickSuggestions: false,
 		});
+
+		// Obsidian pads both linked panes by half their height so the last lines can scroll up
+		// and stay in sync near the end of the document.
+		let bottomPadding = -1;
+		const syncBottomPadding = () => {
+			const next = Math.round(editor.getLayoutInfo().height / 2);
+			if (next === bottomPadding) return;
+
+			bottomPadding = next;
+			editor.updateOptions({ padding: { bottom: next } });
+		};
+		syncBottomPadding();
+		const layoutDisposable = editor.onDidLayoutChange(syncBottomPadding);
 
 		const linkOpenerDisposable = monaco.editor.registerLinkOpener({
 			async open(resource) {
@@ -280,7 +286,8 @@
 		let scrolled = false;
 		if (tabManager.activeTab) {
 			if (tabManager.activeTab.anchorLine > 0) {
-				editor.revealLineNearTop(Math.max(1, tabManager.activeTab.anchorLine - 2), monaco.editor.ScrollType.Smooth);
+				// The preview stores fractional anchor lines.
+				editor.revealLineNearTop(Math.max(1, Math.floor(tabManager.activeTab.anchorLine) - 2), monaco.editor.ScrollType.Smooth);
 				scrolled = true;
 			}
 
@@ -770,6 +777,7 @@
 			mediaQuery.removeEventListener('change', updateTheme);
 			pasteDisposable.dispose();
 			linkOpenerDisposable.dispose();
+			layoutDisposable.dispose();
 			container.removeEventListener('wheel', wheelListener, { capture: true });
 			container.removeEventListener('dragover', preventDefaultDragover, true);
 
@@ -796,82 +804,73 @@
 		};
 	});
 
-	export function syncScrollToLine(line: number, ratio: number = 0) {
-		if (!editor) return;
+	/**
+	 * Fractional source line at the top of the viewport (e.g. 12.4 = 40% into line 12),
+	 * the same scroll unit Obsidian uses to link editor and reading views.
+	 */
+	export function getScrollLine(): number | null {
+		const model = editor?.getModel();
+		if (!editor || !model) return null;
 
-		const model = editor.getModel();
-		if (!model) return;
-
-		const safeLine = Math.max(1, Math.min(model.getLineCount(), line));
-		const layout = editor.getLayoutInfo();
-		const targetScroll = Math.max(0, editor.getTopForLineNumber(safeLine) - layout.height * ratio);
-
-		if (Math.abs(editor.getScrollTop() - targetScroll) <= 5) return;
-
-		isApplyingExternalScroll = true;
-		editor.setScrollTop(targetScroll, monaco.editor.ScrollType.Immediate);
-
-		requestAnimationFrame(() => {
-			isApplyingExternalScroll = false;
-		});
+		const scrollTop = editor.getScrollTop();
+		const lineNumber = findLastLine(1, model.getLineCount(), (line) => editor.getTopForLineNumber(line) <= scrollTop);
+		const span = getLineSpan(lineNumber, model.getLineCount());
+		const fraction = span.height > 0 ? Math.min(1, Math.max(0, (scrollTop - span.top) / span.height)) : 0;
+		return span.first + fraction * (span.last + 1 - span.first);
 	}
 
-	export function getScrollSyncState(): ScrollSyncState | null {
-		if (!editor) return null;
+	/** Moves the viewport top to a fractional source line, easing toward the end by `endProgress` (0-1). */
+	export function applyScrollLine(line: number, endProgress = 0) {
+		const model = editor?.getModel();
+		if (!editor || !model) return;
 
-		const ranges = editor.getVisibleRanges();
-		if (!ranges.length) return null;
+		const lineCount = model.getLineCount();
+		const target = Math.min(Math.max(line, 1), lineCount + 1);
+		const span = getLineSpan(Math.min(Math.floor(target), lineCount), lineCount);
+		const lineTop = span.top + ((target - span.first) / (span.last + 1 - span.first)) * span.height;
+		const maxScrollTop = Math.max(0, editor.getScrollHeight() - editor.getLayoutInfo().height);
+		const scrollTop = easeTowardScrollEnd(lineTop, maxScrollTop, endProgress);
 
-		const line = ranges[0].startLineNumber;
-		const layout = editor.getLayoutInfo();
-		if (layout.height <= 0) return null;
-
-		const lineTop = editor.getTopForLineNumber(line);
-		const scrollTop = editor.getScrollTop();
-		const ratio = (lineTop - scrollTop) / layout.height;
-
-		return {
-			line,
-			ratio,
-			kind: 'viewport',
-			edge: getScrollSyncEdge(),
-		};
+		if (Math.abs(editor.getScrollTop() - scrollTop) < 1) return;
+		editor.setScrollTop(scrollTop, monaco.editor.ScrollType.Immediate);
 	}
 
-	function getScrollSyncEdge(): 'top' | 'bottom' | null {
-		if (!editor) return null;
+	export function getScrollEndProgress(): number {
+		if (!editor) return 0;
+		return getEndProgress(editor.getScrollTop(), editor.getScrollHeight(), editor.getLayoutInfo().height);
+	}
 
-		const layout = editor.getLayoutInfo();
-		const maxScrollTop = Math.max(0, editor.getScrollHeight() - layout.height);
-		const scrollTop = editor.getScrollTop();
-		const epsilon = 4;
-
-		if (scrollTop <= epsilon) {
-			return 'top';
+	/** Largest line in [low, high] satisfying a predicate that is true for a prefix of the range. */
+	function findLastLine(low: number, high: number, predicate: (line: number) => boolean): number {
+		while (low < high) {
+			const mid = Math.ceil((low + high) / 2);
+			if (predicate(mid)) {
+				low = mid;
+			} else {
+				high = mid - 1;
+			}
 		}
+		return low;
+	}
 
-		if (maxScrollTop - scrollTop <= epsilon) {
-			return 'bottom';
-		}
-
-		return null;
+	/**
+	 * Model lines rendered on the same vertical span as `lineNumber`. Lines hidden inside a fold
+	 * report the fold header's position, so the header and its hidden lines share one span.
+	 */
+	function getLineSpan(lineNumber: number, lineCount: number) {
+		const top = editor.getTopForLineNumber(lineNumber);
+		const first = findLastLine(1, lineNumber, (line) => line === 1 || editor.getTopForLineNumber(line - 1) < top);
+		const last = findLastLine(lineNumber, lineCount, (line) => editor.getTopForLineNumber(line) <= top);
+		return { first, last, top, height: editor.getBottomForLineNumber(last) - top };
 	}
 
 	$effect(() => {
 		if (editor && onscrollsync) {
-			const emitViewportSync = () => {
-				if (isApplyingExternalScroll) return;
-
-				const scrollState = getScrollSyncState();
-				if (!scrollState) return;
-
-				onscrollsync?.(scrollState);
-			};
-
 			const d1 = editor.onDidScrollChange((e) => {
-				if (e.scrollTopChanged) {
-					emitViewportSync();
-				}
+				if (!e.scrollTopChanged) return;
+
+				const line = getScrollLine();
+				if (line !== null) onscrollsync?.(line);
 			});
 			return () => {
 				d1.dispose();

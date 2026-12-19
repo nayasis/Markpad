@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
 };
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime};
@@ -45,6 +45,7 @@ struct WatcherState {
     watcher: Mutex<Option<PollingWatcher>>,
 }
 
+mod obsidian_syntax;
 mod setup;
 
 #[tauri::command]
@@ -184,7 +185,12 @@ fn parse_markdown_alt_options(alt: &str) -> Option<(String, EmbedOptions<'_>)> {
     ))
 }
 
-fn build_image_tag(path: &str, alt: &str, options: Option<EmbedOptions<'_>>) -> String {
+fn build_image_tag(
+    path: &str,
+    alt: &str,
+    options: Option<EmbedOptions<'_>>,
+    sourcepos: &str,
+) -> String {
     let mut attributes = vec![format!(
         r#"src="{}""#,
         escape_html_attr(&path.replace(' ', "%20"))
@@ -205,6 +211,8 @@ fn build_image_tag(path: &str, alt: &str, options: Option<EmbedOptions<'_>>) -> 
     }
 
     attributes.push(format!(r#"alt="{}""#, escape_html_attr(alt)));
+
+    attributes.push(format!(r#"data-sourcepos="{}""#, sourcepos));
 
     format!("<img {} />", attributes.join(" "))
 }
@@ -270,16 +278,59 @@ fn spawn_polling_watcher(handle: AppHandle, path: String) -> PollingWatcher {
     }
 }
 
+/// Tracks line/column positions while scanning forward through `content`, producing
+/// comrak-style 1-based `line:column` pairs (columns count bytes).
+struct SourcePositionCursor<'a> {
+    content: &'a str,
+    offset: usize,
+    line: usize,
+    line_start: usize,
+}
+
+impl<'a> SourcePositionCursor<'a> {
+    fn new(content: &'a str) -> Self {
+        Self {
+            content,
+            offset: 0,
+            line: 1,
+            line_start: 0,
+        }
+    }
+
+    /// `offset` must not be smaller than the previously requested offset.
+    fn position(&mut self, offset: usize) -> (usize, usize) {
+        for (index, byte) in self.content.as_bytes()[self.offset..offset]
+            .iter()
+            .enumerate()
+        {
+            if *byte == b'\n' {
+                self.line += 1;
+                self.line_start = self.offset + index + 1;
+            }
+        }
+        self.offset = offset;
+        (self.line, offset - self.line_start + 1)
+    }
+}
+
 fn process_obsidian_embeds(content: &str) -> Cow<'_, str> {
     let re = Regex::new(r"!\[\[(.*?)\]\]").unwrap();
+    let mut cursor = SourcePositionCursor::new(content);
 
     re.replace_all(content, |caps: &Captures| {
-        let inner = &caps[1];
+        // Inside tables Obsidian escapes the size separator: `![[image.png\|200]]`.
+        let inner = caps[1].replace(r"\|", "|");
         let mut parts = inner.splitn(2, '|');
         let path = parts.next().unwrap_or("").trim();
         let options = parts.next().and_then(parse_embed_options);
 
-        build_image_tag(path, path, options)
+        // Embeds are raw HTML to comrak, so record their source lines for scroll sync.
+        let matched = caps.get(0).unwrap();
+        let (start_line, start_column) = cursor.position(matched.start());
+        let (end_line, end_column) = cursor.position(matched.end() - 1);
+        let sourcepos = format!("{start_line}:{start_column}-{end_line}:{end_column}");
+
+        build_image_tag(path, path, options, &sourcepos)
     })
 }
 
@@ -329,7 +380,8 @@ fn process_markdown_image_sizes(html: &str) -> Cow<'_, str> {
 
 #[tauri::command]
 fn convert_markdown(content: &str) -> String {
-    let processed = normalize_indented_fenced_code_blocks(&process_obsidian_embeds(content));
+    let normalized = normalize_indented_fenced_code_blocks(&process_obsidian_embeds(content));
+    let (processed, math) = obsidian_syntax::preprocess(&normalized);
 
     let mut options = ComrakOptions {
         extension: ComrakExtensionOptions {
@@ -350,7 +402,7 @@ fn convert_markdown(content: &str) -> String {
     options.extension.header_ids = Some(String::new());
 
     let html = markdown_to_html(&processed, &options);
-    process_markdown_image_sizes(&html).into_owned()
+    obsidian_syntax::restore_math(&process_markdown_image_sizes(&html), &math)
 }
 
 fn indentation_width(value: &str) -> usize {
@@ -459,7 +511,17 @@ mod tests {
     fn renders_obsidian_embed_with_width() {
         let html = convert_markdown("![[image.png|300]]");
 
-        assert!(html.contains(r#"<img src="image.png" width="300" alt="image.png" />"#));
+        assert!(html.contains(
+            r#"<img src="image.png" width="300" alt="image.png" data-sourcepos="1:1-1:18" />"#
+        ));
+    }
+
+    #[test]
+    fn records_source_lines_for_obsidian_embeds() {
+        let html = convert_markdown("# Title\n\n![[first.png]]\n\ntext ![[second.pdf]]\n");
+
+        assert!(html.contains(r#"src="first.png" alt="first.png" data-sourcepos="3:1-3:14""#));
+        assert!(html.contains(r#"src="second.pdf" alt="second.pdf" data-sourcepos="5:6-5:20""#));
     }
 
     #[test]
@@ -1138,12 +1200,49 @@ struct AppState {
     startup_file: Mutex<Option<String>>,
 }
 
+/// Working directory the process was launched with, captured before it is released.
+static LAUNCH_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+fn resolve_launch_path(arg: &str) -> String {
+    let path = Path::new(arg);
+    if path.is_absolute() {
+        return arg.to_string();
+    }
+
+    match LAUNCH_DIR.get().and_then(Option::as_ref) {
+        Some(dir) => dir.join(path).display().to_string(),
+        None => arg.to_string(),
+    }
+}
+
+fn cli_file_args() -> Vec<String> {
+    std::env::args()
+        .skip(1)
+        .filter(|arg| !arg.starts_with('-'))
+        .map(|arg| resolve_launch_path(&arg))
+        .collect()
+}
+
+/// On Windows a process's working directory keeps an open handle that blocks deleting
+/// that directory and all of its ancestors. Explorer launches file associations with the
+/// file's folder as the working directory, so move to the executable's folder once the
+/// launch directory has been captured for resolving relative CLI paths.
+fn release_launch_dir() {
+    let _ = LAUNCH_DIR.set(std::env::current_dir().ok());
+
+    #[cfg(target_os = "windows")]
+    {
+        let neutral_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf))
+            .unwrap_or_else(std::env::temp_dir);
+        let _ = std::env::set_current_dir(neutral_dir);
+    }
+}
+
 #[tauri::command]
 fn send_markdown_path(state: State<'_, AppState>) -> Vec<String> {
-    let mut files: Vec<String> = std::env::args()
-        .skip(1)
-        .filter(|arg| !arg.starts_with("-"))
-        .collect();
+    let mut files = cli_file_args();
 
     if let Some(startup_path) = state.startup_file.lock().unwrap().as_ref() {
         if !files.contains(startup_path) {
@@ -1309,6 +1408,8 @@ pub fn run() {
                 .build(),
         )
         .setup(|app| {
+            release_launch_dir();
+
             let args: Vec<String> = std::env::args().collect();
             println!("Setup Args: {:?}", args);
 
@@ -1383,9 +1484,7 @@ pub fn run() {
 
             let window = app.get_webview_window(label).unwrap();
 
-            let file_path = args.iter().skip(1).find(|arg| !arg.starts_with("-"));
-
-            if let Some(path) = file_path {
+            if let Some(path) = cli_file_args().first() {
                 let _ = window.emit("file-path", path.as_str());
             }
 
